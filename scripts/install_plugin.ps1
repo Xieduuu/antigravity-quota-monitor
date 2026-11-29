@@ -38,11 +38,16 @@ Copy-Item -Force (Join-Path $RepoRoot "hooks.json") $TargetDir
 Copy-Item -Force (Join-Path $RepoRoot "README.md") $TargetDir
 Copy-Item -Force (Join-Path $RepoRoot "assets\logo.svg") (Join-Path $TargetDir "assets")
 Copy-Item -Force (Join-Path $RepoRoot "server\data_engine.py") (Join-Path $TargetDir "server")
-Copy-Item -Force (Join-Path $RepoRoot "server\live_quota.py") (Join-Path $TargetDir "server")
 Copy-Item -Force (Join-Path $RepoRoot "server\updater.py") (Join-Path $TargetDir "server")
 Copy-Item -Force (Join-Path $RepoRoot "server\hook_tracker.py") (Join-Path $TargetDir "server")
 Copy-Item -Force (Join-Path $RepoRoot "server\mcp_server.py") (Join-Path $TargetDir "server")
 Copy-Item -Force (Join-Path $RepoRoot "ui\app.html") (Join-Path $TargetDir "ui")
+
+# 清理旧版本遗留的 live_quota.py（v0.4.0 起已移除桌面端未公开内部 RPC 读取）
+$legacyLiveQuota = Join-Path $TargetDir "server\live_quota.py"
+if (Test-Path $legacyLiveQuota) {
+    Remove-Item -Force $legacyLiveQuota
+}
 
 Write-Host ""
 Write-Host "安装完成！接下来在 Antigravity 2.0 桌面端中：" -ForegroundColor Green

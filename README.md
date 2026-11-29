@@ -2,8 +2,8 @@
   <img src="./assets/logo.svg" alt="Antigravity Quota & Context Monitor Logo" width="84" height="84" />
   <h1>Antigravity Quota &amp; Context Monitor</h1>
   <p>
-    面向 <strong>Google Antigravity 2.0 桌面端</strong> 的零 Token 消耗本地监控插件<br />
-    实时上下文占用环 · 精确缓存命中率 · 每日用量热力日历 · Gemini / Claude &amp; GPT 额度监控
+    面向 <strong>Google Antigravity 2.0 桌面端</strong> 的零 Token 消耗纯本地监控插件<br />
+    实时上下文占用环 · 精确缓存命中率 · 每日用量热力日历 · Gemini / Claude &amp; GPT 窗口用量统计
   </p>
   <p>
     <img src="https://img.shields.io/badge/Antigravity-2.0%20MCP%20App-6366F1?style=flat-square" alt="Antigravity 2.0 MCP App" />
@@ -72,12 +72,11 @@
 - 所有刷新与同步工具均声明为 `visibility: ["app"]`，对大模型完全不可见，面板刷新不占用对话上下文或模型额度。
 - **纯 Python 标准库后端 + 单文件自包含 HTML 前端**，无需 `pip install` 或 `npm install`。
 
-### 2. 两大额度池实时监控
-- 完整对齐 Antigravity 原生 `View Usage` 分组：
-  - **外显常驻**：`Gemini Models` 的 **5h 限额** 与 **周限额**（极简进度环 + 剩余百分比 + 重置倒计时 + 本机窗口 Token 消耗）
-  - **点击展开**：`Claude & GPT models`（5h / 周限额）
-- 面板通过桌面端本机的 `RetrieveUserQuotaSummary` 接口读取剩余百分比与重置时间，支持点击「同步」跳过缓存立即刷新；同时支持外部额度文件 `external_quota.json` 作为补充来源。
-- 额度解析实现参考了 [Antigravity Model Usage](https://github.com/DYY-Studio/antigravity-model-usage/blob/main/sidecars/usage/main.mjs) 与 [CodexBar](https://github.com/steipete/CodexBar/blob/b41715f3e3fb85d01d807b9bd7a64d9bf384c6f8/Sources/CodexBarCore/Providers/Antigravity/AntigravityQuotaSummaryParser.swift)。
+### 2. 两大模型组窗口用量统计（100% 纯本地只读）
+- 对齐 Antigravity 原生 `View Usage` 分组，基于本机只读会话日志统计窗口消耗：
+  - **外显常驻**：`Gemini Models` 近 **5h** 与 **7天（周）** 本机 Token 消耗、调用次数与输出量
+  - **点击展开**：`Claude & GPT models` 近 **5h** 与 **7天（周）** 本机窗口消耗
+- **合规与零风控设计（v0.4.0+）**：为配合 Antigravity 官方对受支持集成方式的指引，已彻底移除对桌面端未公开内部 RPC 接口（`RetrieveUserQuotaSummary` / `hub_*.json` / CSRF Token）的读取与轮询。日常运行不访问宿主内部端口、不向任何外部服务器发送请求；如需补充展示剩余百分比，仍支持可选的本地文件 `external_quota.json`。
 
 ### 3. 当前会话上下文精确监控
 - 直接读取 Antigravity 本机 `transcript.jsonl` 与 `conversation_summaries.db`（只读），精确展示：
@@ -108,8 +107,7 @@
 │   ├── logo.svg              # 插件矢量图标
 │   └── screenshots/          # README 界面截图
 ├── server/
-│   ├── data_engine.py        # transcript.jsonl 解析、汇总、日历与额度聚合
-│   ├── live_quota.py         # 读取桌面端本机余量和重置时间
+│   ├── data_engine.py        # transcript.jsonl 解析、汇总、日历与窗口用量聚合
 │   ├── updater.py            # 手动触发的安全原地更新模块（含备份与回滚）
 │   ├── hook_tracker.py       # Hook 轻量接收器（<50ms）
 │   └── mcp_server.py         # 纯 Python 标准库 MCP Apps Server（支持 --preview 预览）
@@ -185,14 +183,13 @@ python server/mcp_server.py --preview 8765
 
 ## 隐私与安全说明
 
-- 所有日志读取与额度查询均仅在**本机回环（`127.0.0.1`）与本地磁盘**完成，不向任何第三方服务器发送数据。
-- 会话令牌仅在内存中临时使用，不写入配置文件、不打印日志、不落盘。
+- 日常运行**完全离线只读本地磁盘**（`transcript.jsonl`、`conversation_summaries.db`），不访问 Antigravity 宿主未公开内部端口，不读取任何登录凭据或 CSRF Token，也不向任何第三方服务器发送数据。
+- 仅在用户主动点击面板顶部「检查更新」按钮时，才会连接 GitHub Releases API 查询最新版本。
 - 面板偏好与活跃会话指针仅保存在 Antigravity 分配的 `${PLUGIN_DATA}` 目录中，不会写入代码仓库。
 
 ## 致谢与协作
 
-- **AI 协作开发**：本项目由 [Xieduuu](https://github.com/Xieduuu) 主导需求设计与验收，由 **Google Gemini（Google Antigravity）** 与 **OpenAI GPT（Codex）** 协作完成架构实现、界面打磨与额度同步优化。
-- **开源参考**：额度接口调用与解析实现参考了 [DYY-Studio/antigravity-model-usage](https://github.com/DYY-Studio/antigravity-model-usage) 与 [steipete/CodexBar](https://github.com/steipete/CodexBar)。
+- **AI 协作开发**：本项目由 [Xieduuu](https://github.com/Xieduuu) 主导需求设计与验收，由 **Google Gemini（Google Antigravity）** 与 **OpenAI GPT（Codex）** 协作完成架构实现与界面打磨。
 
 ## License
 

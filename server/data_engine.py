@@ -8,8 +8,8 @@ Antigravity 额度与上下文监控插件 — 核心数据解析与额度引擎
 2. 计算当前会话的精确上下文占用（input_tokens + cache_read_tokens + output_tokens）、
    精确缓存命中率、模型/工具耗时，以及标注为估算值的上下文构成拆分。
 3. 汇总全局今日 / 本月 / 累计 Token 用量与当月每日热力日历。
-4. 对齐 Antigravity 原生 View Usage 的两大额度池（Gemini Models、Claude & GPT），
-   读取桌面端余量及重置时间。
+4. 按 Antigravity 原生 View Usage 的两大模型分组（Gemini Models、Claude & GPT）
+   聚合本机 5h / 周窗口 Token 用量，并支持可选的本地标准文件 external_quota.json。
 """
 
 from __future__ import annotations
@@ -24,11 +24,6 @@ import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-
-if __package__:
-    from .live_quota import LiveQuotaSource
-else:
-    from live_quota import LiveQuotaSource
 
 
 # 两大额度池的 4 个标准桶定义（与 Antigravity 原生 View Usage 完全对齐）
@@ -326,7 +321,6 @@ class QuotaMonitorEngine:
         self.state_file = self.data_dir / "state.json"
         self.active_session_file = self.data_dir / "active_session.json"
         self.external_quota_file = self.data_dir / "external_quota.json"
-        self.live_quota = LiveQuotaSource()
         self.brain_dirs = brain_dirs if brain_dirs is not None else self._discover_brain_dirs()
         self._cache: Dict[str, ParsedConversation] = {}
 
@@ -751,12 +745,11 @@ class QuotaMonitorEngine:
         self,
         bucket_def: Dict[str, Any],
         events: List[StepUsageEvent],
-        live_entry: Any,
         external_entry: Any,
         now: dt.datetime,
         history_map: Dict[str, Any],
     ) -> Tuple[Dict[str, Any], bool]:
-        """计算单个额度桶的本地用量、余量、上次消耗变化与节奏评估。"""
+        """计算单个窗口桶的本地用量，以及可选 external_quota.json 的余量与变化。"""
         group = bucket_def["group"]
         window_hours = bucket_def["windowHours"]
         window_start = now - dt.timedelta(hours=window_hours)
@@ -767,7 +760,7 @@ class QuotaMonitorEngine:
         win_cache = sum(e.cache_read_tokens for e in window_events)
         win_out = sum(e.output_tokens for e in window_events)
         quota: Dict[str, Any] = {
-            "source": "unavailable",
+            "source": "local",
             "remainingPct": None,
             "resetsAt": None,
             "resetsInSec": None,
@@ -776,30 +769,25 @@ class QuotaMonitorEngine:
             "pace": None,
         }
         raw_pct: Optional[float] = None
-        for source_name, entry in (("antigravity", live_entry), ("external", external_entry)):
-            if not isinstance(entry, dict) or isinstance(entry.get("remainingPct"), bool):
-                continue
+        if isinstance(external_entry, dict) and not isinstance(external_entry.get("remainingPct"), bool):
             try:
-                pct = float(entry.get("remainingPct"))
+                pct = float(external_entry.get("remainingPct"))
             except (TypeError, ValueError, OverflowError):
-                continue
-            if not math.isfinite(pct):
-                continue
-            reset_at = parse_iso_utc(entry.get("resetsAt"))
-            if source_name == "external" and reset_at is not None and reset_at <= now:
-                continue
-            resets_in_sec = int((reset_at - now).total_seconds()) if reset_at is not None and reset_at > now else None
-            raw_pct = max(0.0, min(100.0, pct))
-            quota = {
-                "source": source_name,
-                "remainingPct": round(raw_pct, 1),
-                "resetsAt": reset_at.isoformat() if reset_at is not None else None,
-                "resetsInSec": resets_in_sec,
-                "lastBurnPct": None,
-                "estTurnsLeft": None,
-                "pace": None,
-            }
-            break
+                pct = math.nan
+            if math.isfinite(pct):
+                reset_at = parse_iso_utc(external_entry.get("resetsAt"))
+                if reset_at is None or reset_at > now:
+                    resets_in_sec = int((reset_at - now).total_seconds()) if reset_at is not None else None
+                    raw_pct = max(0.0, min(100.0, pct))
+                    quota = {
+                        "source": "external",
+                        "remainingPct": round(raw_pct, 1),
+                        "resetsAt": reset_at.isoformat() if reset_at is not None else None,
+                        "resetsInSec": resets_in_sec,
+                        "lastBurnPct": None,
+                        "estTurnsLeft": None,
+                        "pace": None,
+                    }
 
         # 追踪跨快照的上次消耗（lastBurnPct）与预计剩余轮数（estTurnsLeft）
         history_dirty = False
@@ -912,8 +900,6 @@ class QuotaMonitorEngine:
         conversation_id: Optional[str] = None,
         year: Optional[int] = None,
         month: Optional[int] = None,
-        *,
-        force_quota_refresh: bool = False,
     ) -> Dict[str, Any]:
         """构建前端面板所需的完整实时仪表盘快照。"""
         now_utc = utc_now()
@@ -1142,7 +1128,6 @@ class QuotaMonitorEngine:
 
         first_weekday = dt.date(target_year, target_month, 1).weekday()
 
-        live_buckets = self.live_quota.read(force_refresh=force_quota_refresh)
         external_buckets = self.load_external_quota().get("buckets", {})
         quota_now = utc_now()
         history_map = state.setdefault("quotaHistory", {})
@@ -1152,7 +1137,6 @@ class QuotaMonitorEngine:
             b_metric, dirty = self._compute_bucket_metrics(
                 bucket,
                 all_events,
-                live_buckets.get(bucket["id"]),
                 external_buckets.get(bucket["id"]),
                 quota_now,
                 history_map,
@@ -1163,7 +1147,7 @@ class QuotaMonitorEngine:
         if any_history_dirty:
             self.save_state(state)
         sources_used = {bucket["quota"]["source"] for bucket in buckets}
-        quota_source = next((name for name in ("antigravity", "external") if name in sources_used), "unavailable")
+        quota_source = "external" if "external" in sources_used else "local"
 
         # 会话下拉列表优先展示主会话，避免被派生子代理刷屏
         top_level_convs = [c for c in conversations if not c.parent_conversation_id]

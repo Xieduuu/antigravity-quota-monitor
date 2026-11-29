@@ -34,7 +34,7 @@ from updater import apply_update, check_for_updates
 APP_RESOURCE_URI = "ui://quota-monitor/app.html"
 APP_MIME_TYPE = "text/html;profile=mcp-app"
 SERVER_NAME = "antigravity-quota-monitor"
-SERVER_VERSION = "0.3.1"
+SERVER_VERSION = "0.4.0"
 
 
 def load_app_html() -> str:
@@ -51,8 +51,8 @@ def build_tools_manifest() -> List[Dict[str, Any]]:
             "name": "open_monitor",
             "title": "额度与上下文监控",
             "description": (
-                "打开 Antigravity 额度与上下文监控面板，展示当前会话精确上下文占用、"
-                "缓存命中率、历史每日用量日历及 Gemini / Claude & GPT 额度同步。"
+                "打开 Antigravity 用量与上下文监控面板，纯本地只读展示当前会话精确上下文占用、"
+                "缓存命中率、历史每日用量日历及 Gemini / Claude & GPT 窗口消耗统计。"
             ),
             "inputSchema": {
                 "type": "object",
@@ -80,17 +80,13 @@ def build_tools_manifest() -> List[Dict[str, Any]]:
         {
             "name": "app_get_dashboard",
             "title": "刷新监控仪表盘",
-            "description": "仅限前端 UI 调用：拉取最新会话上下文、额度与指定月份用量日历。",
+            "description": "仅限前端 UI 调用：拉取最新会话上下文、窗口用量与指定月份用量日历。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "conversationId": {"type": "string"},
                     "year": {"type": "integer"},
                     "month": {"type": "integer"},
-                    "forceQuotaRefresh": {
-                        "type": "boolean",
-                        "description": "立即向桌面端查询额度，跳过插件的短时缓存。",
-                    },
                 },
                 "additionalProperties": False,
             },
@@ -271,7 +267,6 @@ class McpQuotaServer:
         if name == "app_get_dashboard":
             dashboard = self.engine.build_dashboard(
                 conversation_id=cid, year=year, month=month,
-                force_quota_refresh=args.get("forceQuotaRefresh") is True,
             )
             return {
                 "content": [{"type": "text", "text": "ok"}],
@@ -391,9 +386,8 @@ def run_preview_http_server(engine: QuotaMonitorEngine, port: int) -> None:
                 cid = (qs.get("conversationId") or [None])[0]
                 year = int(qs["year"][0]) if "year" in qs and qs["year"][0] else None
                 month = int(qs["month"][0]) if "month" in qs and qs["month"][0] else None
-                force_quota_refresh = qs.get("forceQuotaRefresh") == ["true"]
                 self._send_json(engine.build_dashboard(
-                    conversation_id=cid, year=year, month=month, force_quota_refresh=force_quota_refresh,
+                    conversation_id=cid, year=year, month=month,
                 ))
                 return
 

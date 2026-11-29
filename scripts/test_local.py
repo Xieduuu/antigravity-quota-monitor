@@ -3,9 +3,9 @@
 Antigravity Quota & Context Monitor 自动化测试脚本。
 
 覆盖验证：
-1. 模型分组归类（Gemini / Claude & GPT / Argon）与上下文窗口默认值。
+1. 模型分组归类（Gemini / Claude & GPT）与上下文窗口默认值。
 2. transcript.jsonl 解析准确性（上下文占用、缓存命中率、时间统计、分段守恒）。
-3. 桌面端余量同步、短时缓存和外部额度文件回退。
+3. 纯本地窗口用量统计与可选外部额度文件 external_quota.json 接入。
 4. hook_tracker.py 子进程 stdin/stdout 契约测试。
 5. mcp_server.py 完整 stdio JSON-RPC 2.0 协议端到端联调（含 MCP Apps 元数据断言）。
 """
@@ -21,7 +21,6 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "server"))
@@ -31,7 +30,6 @@ from data_engine import (  # noqa: E402
     classify_model_group,
     get_default_context_limit,
 )
-from live_quota import LiveQuotaSource, parse_quota_summary  # noqa: E402
 from mcp_server import McpQuotaServer  # noqa: E402
 
 
@@ -112,8 +110,7 @@ def test_classification() -> None:
     print("[PASS] 模型分类与上下文默认上限")
 
 
-@patch.object(LiveQuotaSource, "read", return_value={})
-def test_engine_and_quota_window(_mock_live_quota) -> None:
+def test_engine_and_quota_window() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         brain = tmp_path / "brain"
@@ -235,84 +232,46 @@ def test_hook_tracker() -> None:
         print("[PASS] hook_tracker.py 生命周期钩子契约")
 
 
-def test_live_quota_precedence() -> None:
+def test_external_quota_and_local_fallback() -> None:
     now = dt.datetime.now(dt.timezone.utc)
     future = (now + dt.timedelta(hours=3)).isoformat()
     expired = (now - dt.timedelta(seconds=1)).isoformat()
-    payload = {"response": {"groups": [{"buckets": [
-        {"bucketId": "gemini-5h", "remainingFraction": 0, "resetTime": future},
-        {"bucketId": "gemini-weekly", "remaining": {"remainingFraction": 0.44}, "resetTime": expired},
-        {"bucketId": "gemini-argon-wtu-weekly", "remaining": {"case": "remainingFraction", "value": 0.5}},
-        {"bucketId": "3p-5h", "remainingFraction": 0.8, "disabled": True},
-        {"bucketId": "3p-weekly", "resetTime": future},
-    ]}]}}
-    buckets = parse_quota_summary(payload)
-    assert set(buckets) == {"gemini_5h", "gemini_weekly"}
 
     with tempfile.TemporaryDirectory() as tmp:
         engine = QuotaMonitorEngine(data_dir=Path(tmp), brain_dirs=[])
         engine.state_file.write_text(json.dumps({
-            "calibrations": {"claude_gpt_weekly": {"remainingPct": 72, "calibratedAt": now.isoformat()}},
             "preferences": {"unitMode": "exact"},
         }), encoding="utf-8")
+
+        # 无外部文件时应优雅工作在纯本地统计模式（source == "local"）
+        dash_local = engine.build_dashboard()
+        assert dash_local["quotas"]["source"] == "local"
+        assert all(b["quota"]["source"] == "local" and b["quota"]["remainingPct"] is None for b in dash_local["quotas"]["buckets"])
+
+        # 写入可选 external_quota.json：未过期项生效，已过期项自动回退为 local
         engine.external_quota_file.write_text(json.dumps({
             "updatedAt": now.isoformat(),
             "buckets": {
-                "gemini_5h": {"remainingPct": 95},
+                "gemini_5h": {"remainingPct": 88.5, "resetsAt": future},
                 "claude_gpt_5h": {"remainingPct": 81},
                 "claude_gpt_weekly": {"remainingPct": 34, "resetsAt": expired},
             },
         }), encoding="utf-8")
 
-        with patch.object(engine.live_quota, "read", return_value=buckets):
-            dashboard = engine.build_dashboard()
+        dashboard = engine.build_dashboard()
         quotas = dashboard["quotas"]
         by_id = {bucket["id"]: bucket["quota"] for bucket in quotas["buckets"]}
         assert dashboard["preferences"]["unitMode"] == "exact"
-        assert quotas["source"] == "antigravity"
-        assert by_id["gemini_5h"]["source"] == "antigravity"
-        assert by_id["gemini_5h"]["remainingPct"] == 0
+        assert quotas["source"] == "external"
+        assert by_id["gemini_5h"]["source"] == "external"
+        assert by_id["gemini_5h"]["remainingPct"] == 88.5
         assert by_id["gemini_5h"]["resetsInSec"] > 0
-        assert by_id["gemini_weekly"]["remainingPct"] == 44
-        assert by_id["gemini_weekly"]["resetsInSec"] is None
         assert "argon_weekly" not in by_id
         assert by_id["claude_gpt_5h"]["source"] == "external"
         assert by_id["claude_gpt_5h"]["remainingPct"] == 81
-        assert by_id["claude_gpt_weekly"]["source"] == "unavailable"
+        assert by_id["claude_gpt_weekly"]["source"] == "local"
         assert by_id["claude_gpt_weekly"]["remainingPct"] is None
-    print("[PASS] 本机额度解析、实时来源优先和逐项回退")
-
-
-def test_manual_sync_bypasses_cache() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        engine = QuotaMonitorEngine(data_dir=Path(tmp), brain_dirs=[])
-        server = McpQuotaServer(engine)
-        snapshots = [
-            {"gemini_5h": {"remainingPct": 90}},
-            {"gemini_5h": {"remainingPct": 68}},
-            {},
-        ]
-        mock_read = patch.object(engine.live_quota, "_read_uncached", side_effect=snapshots)
-        with patch("live_quota.time.monotonic", return_value=100), mock_read as read:
-            for args, expected in [
-                ({}, 90),
-                ({}, 90),
-                ({"forceQuotaRefresh": True}, 68),
-                ({}, 68),
-                ({"forceQuotaRefresh": True}, None),
-            ]:
-                reply = server.handle_request({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": {"name": "app_get_dashboard", "arguments": args},
-                })
-                buckets = reply["result"]["structuredContent"]["quotas"]["buckets"]
-                first = next(bucket for bucket in buckets if bucket["id"] == "gemini_5h")
-                assert first["quota"]["remainingPct"] == expected
-            assert len(read.call_args_list) == 3
-            assert all(call.args == (True,) for call in read.call_args_list)
-    print("[PASS] 手动同步跳过额度缓存，失败时返回不可用状态")
+    print("[PASS] 纯本地窗口统计与可选外部额度文件回退")
 
 
 def test_mcp_stdio_protocol() -> None:
@@ -336,7 +295,7 @@ def test_mcp_stdio_protocol() -> None:
                 "method": "tools/call",
                 "params": {
                     "name": "app_get_dashboard",
-                    "arguments": {"forceQuotaRefresh": True},
+                    "arguments": {},
                 },
             },
         ]
@@ -375,7 +334,7 @@ def test_mcp_stdio_protocol() -> None:
         assert tools["app_get_dashboard"]["_meta"]["ui"]["visibility"] == ["app"]
         assert tools["app_check_update"]["_meta"]["ui"]["visibility"] == ["app"]
         assert tools["app_apply_update"]["_meta"]["ui"]["visibility"] == ["app"]
-        assert tools["app_get_dashboard"]["inputSchema"]["properties"]["forceQuotaRefresh"]["type"] == "boolean"
+        assert "forceQuotaRefresh" not in tools["app_get_dashboard"]["inputSchema"]["properties"]
         assert set(tools) == {
             "open_monitor",
             "app_get_dashboard",
@@ -391,11 +350,11 @@ def test_mcp_stdio_protocol() -> None:
         assert "<!DOCTYPE html>" in html_text and "ui/initialize" in html_text
         assert len(html_text.encode("utf-8")) < 10 * 1024 * 1024
 
-        # 校验打开面板和手动同步在桌面端不可用时仍返回结构化数据
+        # 校验打开面板与刷新返回纯本地结构化数据
         open_res = responses[4]["result"]
         assert open_res["structuredContent"]["session"]["context"]["usedTokens"] == 25000
         synced = responses[5]["result"]["structuredContent"]
-        assert synced["quotas"]["source"] == "unavailable"
+        assert synced["quotas"]["source"] == "local"
         assert all(b["quota"]["remainingPct"] is None for b in synced["quotas"]["buckets"])
         print("[PASS] MCP stdio JSON-RPC 2.0 与 MCP Apps 协议端到端测试")
 
@@ -512,7 +471,6 @@ def test_v030_actionable_metrics() -> None:
         )
 
         engine = QuotaMonitorEngine(data_dir=data_dir, brain_dirs=[brain])
-        engine.live_quota.read = lambda force_refresh=False: {}
         d1 = engine.build_dashboard()
         assert d1["session"]["conversationId"] == parent_id
         assert d1["session"]["subagents"]["count"] == 1
@@ -542,8 +500,7 @@ if __name__ == "__main__":
     test_classification()
     test_engine_and_quota_window()
     test_hook_tracker()
-    test_live_quota_precedence()
-    test_manual_sync_bypasses_cache()
+    test_external_quota_and_local_fallback()
     test_mcp_stdio_protocol()
     test_updater_safe_apply()
     test_v030_actionable_metrics()
